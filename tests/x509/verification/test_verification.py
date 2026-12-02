@@ -361,6 +361,125 @@ class TestServerVerifier:
             ):
                 verifier.verify(wildcard_leaf, [])
 
+    def test_wildcard_san_permitted_dns_name_constraint(self):
+        # CVE-2026-69248: a wildcard SAN like `*.example.com` must not
+        # satisfy a CA's permitted DNS subtree of `foo.example.com`, since
+        # the wildcard can also expand to names outside of that subtree,
+        # such as `bar.example.com`.
+        validation_time = datetime.datetime(
+            2025, 1, 1, tzinfo=datetime.timezone.utc
+        )
+        not_before = validation_time - datetime.timedelta(days=1)
+        not_after = validation_time + datetime.timedelta(days=1)
+
+        ca_key = ec.generate_private_key(ec.SECP256R1())
+        ca_name = x509.Name(
+            [x509.NameAttribute(NameOID.COMMON_NAME, "permitted-nc-ca")]
+        )
+
+        def make_ca(permitted: str) -> x509.Certificate:
+            return (
+                x509.CertificateBuilder()
+                .subject_name(ca_name)
+                .issuer_name(ca_name)
+                .public_key(ca_key.public_key())
+                .serial_number(x509.random_serial_number())
+                .not_valid_before(not_before)
+                .not_valid_after(not_after)
+                .add_extension(
+                    x509.BasicConstraints(ca=True, path_length=None),
+                    critical=True,
+                )
+                .add_extension(
+                    x509.KeyUsage(
+                        digital_signature=False,
+                        content_commitment=False,
+                        key_encipherment=False,
+                        data_encipherment=False,
+                        key_agreement=False,
+                        key_cert_sign=True,
+                        crl_sign=True,
+                        encipher_only=False,
+                        decipher_only=False,
+                    ),
+                    critical=True,
+                )
+                .add_extension(
+                    x509.SubjectKeyIdentifier.from_public_key(
+                        ca_key.public_key()
+                    ),
+                    critical=False,
+                )
+                .add_extension(
+                    x509.NameConstraints(
+                        permitted_subtrees=[DNSName(permitted)],
+                        excluded_subtrees=None,
+                    ),
+                    critical=True,
+                )
+                .sign(ca_key, hashes.SHA256())
+            )
+
+        def make_leaf(san: str) -> x509.Certificate:
+            leaf_key = ec.generate_private_key(ec.SECP256R1())
+            return (
+                x509.CertificateBuilder()
+                .subject_name(
+                    x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, san)])
+                )
+                .issuer_name(ca_name)
+                .public_key(leaf_key.public_key())
+                .serial_number(x509.random_serial_number())
+                .not_valid_before(not_before)
+                .not_valid_after(not_after)
+                .add_extension(
+                    x509.SubjectAlternativeName([DNSName(san)]),
+                    critical=False,
+                )
+                .add_extension(
+                    x509.AuthorityKeyIdentifier.from_issuer_public_key(
+                        ca_key.public_key()
+                    ),
+                    critical=False,
+                )
+                .add_extension(
+                    x509.ExtendedKeyUsage([ExtendedKeyUsageOID.SERVER_AUTH]),
+                    critical=False,
+                )
+                .sign(ca_key, hashes.SHA256())
+            )
+
+        ca = make_ca("foo.example.com")
+        builder = PolicyBuilder().store(Store([ca])).time(validation_time)
+
+        # Control: a non-wildcard SAN inside the permitted subtree verifies.
+        foo_leaf = make_leaf("foo.example.com")
+        verifier = builder.build_server_verifier(DNSName("foo.example.com"))
+        assert verifier.verify(foo_leaf, []) == [foo_leaf, ca]
+
+        # The wildcard leaf is not contained by the permitted subtree, so it
+        # is rejected both for a peer name inside that subtree and for a
+        # sibling outside of it.
+        wildcard_leaf = make_leaf("*.example.com")
+        for peer in ("foo.example.com", "bar.example.com"):
+            verifier = builder.build_server_verifier(DNSName(peer))
+            with pytest.raises(
+                VerificationError,
+                match="no permitted name constraints matched SAN",
+            ):
+                verifier.verify(wildcard_leaf, [])
+
+        # A permitted subtree containing the wildcard's base name contains
+        # every name the wildcard can expand to, so it is still accepted.
+        parent_ca = make_ca("example.com")
+        verifier = (
+            PolicyBuilder()
+            .store(Store([parent_ca]))
+            .time(validation_time)
+            .build_server_verifier(DNSName("bar.example.com"))
+        )
+        assert verifier.verify(wildcard_leaf, []) == [wildcard_leaf, parent_ca]
+
 
 SUPPORTED_EXTENSION_TYPES = (
     x509.AuthorityInformationAccess,
