@@ -139,6 +139,69 @@ def _load_cert_key():
     return cert, key
 
 
+def _openssl_frees_only_its_own_pkcs7_verify_bios(backend) -> bool:
+    # OpenSSL's PKCS7_verify() freed the caller's data BIO when a SignedData
+    # has an empty digestAlgorithms SET (CVE-2026-45447), so the caller's own
+    # BIO_free() was a use-after-free. Fixed in 3.0.21, 3.4.6, 3.5.7, 3.6.3
+    # and 4.0.1; any other branch older than 4.1 (or LibreSSL) is not.
+    version = backend.openssl_version_number()
+    first_fixed = {
+        0x300: 0x30000150,
+        0x304: 0x30400060,
+        0x305: 0x30500070,
+        0x306: 0x30600030,
+        0x400: 0x40000010,
+    }.get(version >> 20, 0x40100000)
+    return version >= first_fixed
+
+
+def _der_header(data: bytes, offset: int) -> typing.Tuple[int, int, int]:
+    # (tag, start of contents, end of contents) of the DER element at offset
+    tag = data[offset]
+    length = data[offset + 1]
+    start = offset + 2
+    if length & 0x80:
+        num_bytes = length & 0x7F
+        length = int.from_bytes(data[start : start + num_bytes], "big")
+        start += num_bytes
+    return tag, start, start + length
+
+
+def _der_long(tag: int, contents: bytes) -> bytes:
+    # Only used for elements well over 127 bytes, where the long form is DER
+    assert len(contents) >= 0x80
+    size = len(contents).to_bytes((len(contents).bit_length() + 7) // 8, "big")
+    return bytes([tag, 0x80 | len(size)]) + size + contents
+
+
+def _with_empty_digest_algorithms(sig: bytes) -> bytes:
+    # ContentInfo ::= SEQUENCE { contentType, [0] EXPLICIT SignedData }
+    # SignedData ::= SEQUENCE { version, digestAlgorithms SET OF ..., ... }
+    tag, content_info, _ = _der_header(sig, 0)
+    assert tag == 0x30
+    tag, _, content_type_end = _der_header(sig, content_info)
+    assert tag == 0x06
+    tag, explicit, _ = _der_header(sig, content_type_end)
+    assert tag == 0xA0
+    tag, signed_data, signed_data_end = _der_header(sig, explicit)
+    assert tag == 0x30
+    tag, _, version_end = _der_header(sig, signed_data)
+    assert tag == 0x02
+    tag, digest_algs, digest_algs_end = _der_header(sig, version_end)
+    assert tag == 0x31
+    assert digest_algs_end > digest_algs
+    signed_data_contents = (
+        sig[signed_data:version_end]
+        + b"\x31\x00"
+        + sig[digest_algs_end:signed_data_end]
+    )
+    return _der_long(
+        0x30,
+        sig[content_info:content_type_end]
+        + _der_long(0xA0, _der_long(0x30, signed_data_contents)),
+    )
+
+
 @pytest.mark.supported(
     only_if=lambda backend: backend.pkcs7_supported(),
     skip_message="Requires OpenSSL with PKCS7 support",
@@ -858,6 +921,36 @@ class TestPKCS7SignatureBuilder:
         assert (
             sig.count(rsa_cert.public_bytes(serialization.Encoding.DER)) == 2
         )
+
+    @pytest.mark.supported(
+        only_if=_openssl_frees_only_its_own_pkcs7_verify_bios,
+        skip_message="Requires an OpenSSL with the CVE-2026-45447 fix",
+    )
+    def test_verify_empty_digest_algorithms(self, backend):
+        data = b"hello world"
+        cert, key = _load_cert_key()
+        options = [pkcs7.PKCS7Options.DetachedSignature]
+        sig = (
+            pkcs7.PKCS7SignatureBuilder()
+            .set_data(data)
+            .add_signer(cert, key, hashes.SHA256())
+            .sign(serialization.Encoding.DER, options)
+        )
+        test_support.pkcs7_verify(
+            serialization.Encoding.DER, sig, data, [cert], options
+        )
+
+        # Same signature, but with digestAlgorithms an empty SET: OpenSSL
+        # still parses it and finds the signer, then must fail verification
+        # without freeing the caller-owned data BIO (CVE-2026-45447), which
+        # pkcs7_verify frees itself once PKCS7_verify() returns.
+        tampered = _with_empty_digest_algorithms(sig)
+        assert pkcs7.load_der_pkcs7_certificates(tampered) == [cert]
+        for _ in range(3):
+            with pytest.raises(exceptions.InternalError):
+                test_support.pkcs7_verify(
+                    serialization.Encoding.DER, tampered, data, [cert], options
+                )
 
 
 def _load_rsa_cert_key():
